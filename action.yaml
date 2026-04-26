@@ -1,0 +1,83 @@
+name: 'Upload file from URL'
+description: 'Download a file from a URL and upload it to the repo or a release'
+inputs:
+  download_url:
+    description: 'Direct URL of the file to download'
+    required: true
+  upload_target:
+    description: 'Where to upload the file? (repo or releases)'
+    required: true
+    default: 'releases'
+  target_path:
+    description: 'Destination path inside the repo (only for upload_target=repo)'
+    required: false
+    default: 'downloads'
+runs:
+  using: 'composite'
+  steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+
+    - name: Download file
+      id: download
+      shell: bash
+      run: |
+        URL="${{ inputs.download_url }}"
+        FILENAME=$(basename "$URL" | cut -d '?' -f1)
+        if [[ -z "$FILENAME" || "$FILENAME" =~ ^(www\.|https?://) ]]; then
+          FILENAME="downloaded_file"
+        fi
+        echo "filename=$FILENAME" >> $GITHUB_OUTPUT
+        curl -L -o "$FILENAME" "$URL"
+        SIZE=$(stat -c%s "$FILENAME")
+        echo "size_bytes=$SIZE" >> $GITHUB_OUTPUT
+
+    - name: Validate size for Repo (max 100 MB)
+      if: inputs.upload_target == 'repo'
+      shell: bash
+      run: |
+        SIZE=${{ steps.download.outputs.size_bytes }}
+        MAX=$((100 * 1024 * 1024))
+        if [ $SIZE -gt $MAX ]; then
+          echo "❌ File size >100 MB. Use 'releases' target for larger files (max 2 GB)."
+          exit 1
+        fi
+
+    - name: Validate size for Releases (max 2 GB)
+      if: inputs.upload_target == 'releases'
+      shell: bash
+      run: |
+        SIZE=${{ steps.download.outputs.size_bytes }}
+        MAX=$((2 * 1024 * 1024 * 1024))
+        if [ $SIZE -gt $MAX ]; then
+          echo "❌ File size >2 GB. GitHub Releases does not allow larger files."
+          exit 1
+        fi
+
+    - name: Upload to repository
+      if: inputs.upload_target == 'repo'
+      shell: bash
+      run: |
+        FILENAME="${{ steps.download.outputs.filename }}"
+        TARGET_DIR="${{ inputs.target_path }}"
+        mkdir -p "$TARGET_DIR"
+        mv "$FILENAME" "$TARGET_DIR/$FILENAME"
+        git config user.name "github-actions[bot]"
+        git config user.email "github-actions[bot]@users.noreply.github.com"
+        git add "$TARGET_DIR/$FILENAME"
+        git commit -m "Add file from URL: ${{ inputs.download_url }}"
+        git push
+
+    - name: Upload to release
+      if: inputs.upload_target == 'releases'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        FILENAME="${{ steps.download.outputs.filename }}"
+        TAG_NAME="upload-$(date +'%Y%m%d-%H%M%S')"
+        gh release create "$TAG_NAME" \
+          --title "File upload from action" \
+          --notes "Uploaded from URL: ${{ inputs.download_url }}" \
+          --target "${{ github.ref_name }}"
+        gh release upload "$TAG_NAME" "$FILENAME" --clobber
